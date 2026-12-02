@@ -13,7 +13,7 @@ from matplotlib import cm
 GPU_TIERS = {
     "T4":   {"nx": 512,  "ny": 512,  "frames": 180, "dtype": "float32", "nu": 1.2e-4, "kappa_T": 1.2e-4, "kappa_S": 1.2e-5, "dt": 1.5e-4, "steps_per_frame": 12},
     "L4":   {"nx": 1024, "ny": 1024, "frames": 300, "dtype": "float32", "nu": 6.0e-5, "kappa_T": 6.0e-5, "kappa_S": 6.0e-6, "dt": 8.0e-5, "steps_per_frame": 16},
-    "V4":   {"nx": 1536, "ny": 1536, "frames": 360, "dtype": "float32", "nu": 3.5e-5, "kappa_T": 3.5e-5, "kappa_S": 3.5e-6, "dt": 5.5e-5, "steps_per_frame": 18},
+    "G4":   {"nx": 1536, "ny": 1536, "frames": 360, "dtype": "float32", "nu": 3.5e-5, "kappa_T": 3.5e-5, "kappa_S": 3.5e-6, "dt": 5.5e-5, "steps_per_frame": 18},
     "A100": {"nx": 2048, "ny": 2048, "frames": 450, "dtype": "float64", "nu": 2.5e-5, "kappa_T": 2.5e-5, "kappa_S": 2.5e-6, "dt": 4.0e-5, "steps_per_frame": 22},
 }
 
@@ -22,7 +22,7 @@ def detect_gpu_tier():
     props = cp.cuda.runtime.getDeviceProperties(0)
     raw_name = props["name"].decode("utf-8") if isinstance(props["name"], bytes) else str(props["name"])
     upper = raw_name.upper()
-    for tier in ("A100", "V4", "L4", "T4"):
+    for tier in ("A100", "G4", "L4", "T4"):
         if tier in upper:
             return tier, raw_name
     return "T4", raw_name
@@ -30,7 +30,7 @@ def detect_gpu_tier():
 
 def main():
     parser = argparse.ArgumentParser(description="GPU-adaptive 2D double-diffusive salt-finger simulation")
-    parser.add_argument("--tier", choices=["AUTO", "T4", "L4", "V4", "A100"], default="AUTO")
+    parser.add_argument("--tier", choices=["AUTO", "T4", "L4", "G4", "A100"], default="AUTO")
     parser.add_argument("--frames", type=int, default=None, help="Override frame count")
     parser.add_argument("--out-dir", type=str, default="assets")
     args = parser.parse_args()
