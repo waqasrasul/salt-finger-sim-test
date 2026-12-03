@@ -1,216 +1,227 @@
 #!/usr/bin/env python3
+"""
+2D salt-finger (double-diffusive) convection: GPU-adaptive pseudo-spectral solver.
+
+What this script does
+---------------------
+* Solves the 2-D vorticity-temperature-salinity (Boussinesq) equations on a doubly periodic box [0,1]^2
+  with an integrating-factor Heun (RK2) time stepper and 2/3 de-aliasing.
+* Warm, salty water sits ABOVE cold, fresh water (salt-finger configuration). The interface is at y = 0.5.
+* The solver evolves the *departures* T' = T - T0(y) and S' = S - S0(y) from the smooth base profile.
+  This keeps every spectral field smooth and periodic (the full T and S jump across the periodic wrap
+  and would otherwise ring through the whole domain via the Gibbs phenomenon).
+* Top and bottom sponge layers relax the departures to zero, so the bulk layers stay quiescent.
+* Runs on CuPy (GPU) when available, otherwise on NumPy (CPU) so the same file can be checked anywhere:
+      python3 run_test.py --cpu --tier T4 --grid 256 --frames 60
+
+Outputs (in --out-dir, default assets/):  salt_finger_<TIER>.mp4  and  simulation_meta_<TIER>.json
+Frames are streamed straight into ffmpeg (no raw frames are written to disk).
+"""
 import argparse
 import json
 import os
-import shutil
 import subprocess
 import time
+
 import numpy as np
-import cupy as cp
-from matplotlib import cm
+import matplotlib
 
+try:
+    import cupy as cp
+    HAVE_CUPY = True
+except Exception:                                            # CPU fallback
+    cp = None
+    HAVE_CUPY = False
 
+# Per-tier settings. nu, kappa_T, kappa_S and dt are chosen so that the finger width is resolved by
+# roughly 6-10 grid points on every tier (the finger scale is set by nu and the two diffusivities).
+# tau = kappa_S / kappa_T (diffusivity ratio), Pr = nu / kappa_T.
 GPU_TIERS = {
-    "T4":   {"nx": 512,  "ny": 512,  "frames": 180, "dtype": "float32", "nu": 1.2e-4, "kappa_T": 1.2e-4, "kappa_S": 1.2e-5, "dt": 1.5e-4, "steps_per_frame": 12},
-    "L4":   {"nx": 1024, "ny": 1024, "frames": 300, "dtype": "float32", "nu": 6.0e-5, "kappa_T": 6.0e-5, "kappa_S": 6.0e-6, "dt": 8.0e-5, "steps_per_frame": 16},
-    "G4":   {"nx": 1536, "ny": 1536, "frames": 360, "dtype": "float32", "nu": 3.5e-5, "kappa_T": 3.5e-5, "kappa_S": 3.5e-6, "dt": 5.5e-5, "steps_per_frame": 18},
-    "A100": {"nx": 2048, "ny": 2048, "frames": 450, "dtype": "float64", "nu": 2.5e-5, "kappa_T": 2.5e-5, "kappa_S": 2.5e-6, "dt": 4.0e-5, "steps_per_frame": 22},
+    "T4":   {"n": 512,  "frames": 180, "dtype": "float32", "nu": 1.2e-4, "kappa_T": 1.2e-4, "tau": 0.1, "t_end": 8.0},
+    "L4":   {"n": 1024, "frames": 300, "dtype": "float32", "nu": 6.0e-5, "kappa_T": 6.0e-5, "tau": 0.1, "t_end": 8.0},
+    "G4":   {"n": 1536, "frames": 360, "dtype": "float32", "nu": 3.5e-5, "kappa_T": 3.5e-5, "tau": 0.1, "t_end": 8.0},
+    "A100": {"n": 2048, "frames": 450, "dtype": "float64", "nu": 2.5e-5, "kappa_T": 2.5e-5, "tau": 0.1, "t_end": 8.0},
 }
 
 
 def detect_gpu_tier():
+    """Identify the Colab GPU by name first, then by memory (the name of a new GPU may not contain 'G4')."""
     props = cp.cuda.runtime.getDeviceProperties(0)
-    raw_name = props["name"].decode("utf-8") if isinstance(props["name"], bytes) else str(props["name"])
-    upper = raw_name.upper()
-    for tier in ("A100", "G4", "L4", "T4"):
-        if tier in upper:
-            return tier, raw_name
-    return "T4", raw_name
+    raw = props["name"].decode("utf-8") if isinstance(props["name"], bytes) else str(props["name"])
+    up, mem_gb = raw.upper(), props["totalGlobalMem"] / 2**30
+    if "A100" in up or "H100" in up:
+        return "A100", raw
+    if "L4" in up.split() or " L4" in up or up.endswith("L4"):
+        return "L4", raw
+    if "T4" in up:
+        return "T4", raw
+    if any(s in up for s in ("RTX PRO", "BLACKWELL", "G4", "6000")):
+        return "G4", raw
+    return ("A100" if mem_gb > 60 else "G4" if mem_gb > 30 else "L4" if mem_gb > 18 else "T4"), raw
 
 
 def main():
-    parser = argparse.ArgumentParser(description="GPU-adaptive 2D double-diffusive salt-finger simulation")
-    parser.add_argument("--tier", choices=["AUTO", "T4", "L4", "G4", "A100"], default="AUTO")
-    parser.add_argument("--frames", type=int, default=None, help="Override frame count")
-    parser.add_argument("--out-dir", type=str, default="assets")
-    args = parser.parse_args()
+    ap = argparse.ArgumentParser(description="GPU-adaptive 2D double-diffusive salt-finger simulation")
+    ap.add_argument("--tier", choices=["AUTO", "T4", "L4", "G4", "A100"], default="AUTO")
+    ap.add_argument("--frames", type=int, default=None, help="override the frame count")
+    ap.add_argument("--grid", type=int, default=None, help="override the grid size (n x n)")
+    ap.add_argument("--cpu", action="store_true", help="force NumPy on the CPU")
+    ap.add_argument("--out-dir", default="assets")
+    ap.add_argument("--t-end", type=float, default=None, help="override the simulated end time")
+    ap.add_argument("--png-dir", default=None, help="also save every frame as PNG here (used to build the website frames)")
+    args = ap.parse_args()
 
-    detected_tier, gpu_name = detect_gpu_tier()
-    tier = detected_tier if args.tier == "AUTO" else args.tier
+    use_gpu = HAVE_CUPY and not args.cpu
+    xp = cp if use_gpu else np
+    gpu_name = "CPU (NumPy)"
+    detected = "T4"
+    if use_gpu:
+        detected, gpu_name = detect_gpu_tier()
+    tier = detected if args.tier == "AUTO" else args.tier
     cfg = dict(GPU_TIERS[tier])
-    if args.frames is not None:
+    if args.frames:
         cfg["frames"] = args.frames
+    if args.t_end:
+        cfg["t_end"] = args.t_end
+    if args.grid:                       # keep the physics comparable on a coarser/finer grid
+        s = args.grid / cfg["n"]
+        cfg["n"] = args.grid
+        cfg["nu"] /= s ** 1.5; cfg["kappa_T"] /= s ** 1.5
+    n = cfg["n"]
+    dtype = xp.float64 if cfg["dtype"] == "float64" else xp.float32
+    D = lambda v: dtype(v)
 
-    nx, ny = cfg["nx"], cfg["ny"]
-    dtype = cp.float64 if cfg["dtype"] == "float64" else cp.float32
-    nu = dtype(cfg["nu"])
-    kappa_T = dtype(cfg["kappa_T"])
-    kappa_S = dtype(cfg["kappa_S"])
-    dt = dtype(cfg["dt"])
-    g_alpha = dtype(1.4)
-    g_beta = dtype(1.0)
+    nu, kT = D(cfg["nu"]), D(cfg["kappa_T"])
+    kS = D(cfg["kappa_T"] * cfg["tau"])
+    g_alpha, g_beta = D(1.4), D(1.0)    # buoyancy weights of T (stabilising) and S (destabilising)
 
     os.makedirs(args.out_dir, exist_ok=True)
-    tmp_dir = os.path.join(args.out_dir, f"_tmp_frames_{tier}")
-    shutil.rmtree(tmp_dir, ignore_errors=True)
-    os.makedirs(tmp_dir, exist_ok=True)
+    if args.png_dir:
+        os.makedirs(args.png_dir, exist_ok=True)
 
-    # 2D periodic domain [0, 1] x [0, 1] with top/bottom sponge layers to prevent wrap-around leakage
-    x = cp.linspace(0.0, 1.0, nx, endpoint=False, dtype=dtype)
-    y = cp.linspace(0.0, 1.0, ny, endpoint=False, dtype=dtype)
-    X, Y = cp.meshgrid(x, y, indexing="xy")
+    x = xp.linspace(0.0, 1.0, n, endpoint=False, dtype=dtype)
+    X, Y = xp.meshgrid(x, x, indexing="xy")             # arrays are [y, x]
+    dy = 1.0 / n
 
-    kx = (2.0 * np.pi * cp.fft.fftfreq(nx, d=1.0 / nx)).astype(dtype)
-    ky = (2.0 * np.pi * cp.fft.fftfreq(ny, d=1.0 / ny)).astype(dtype)
-    KX, KY = cp.meshgrid(kx, ky, indexing="xy")
-    K2 = KX**2 + KY**2
-    inv_K2 = cp.where(K2 > 0, 1.0 / K2, 0.0).astype(dtype)
+    k1d = (2.0 * np.pi * xp.fft.fftfreq(n, d=1.0 / n)).astype(dtype)
+    KX, KY = xp.meshgrid(k1d, k1d, indexing="xy")
+    K2 = KX ** 2 + KY ** 2
+    inv_K2 = xp.where(K2 > 0, 1.0 / xp.where(K2 > 0, K2, 1.0), 0.0).astype(dtype)
+    kcut = (np.pi * n) * (2.0 / 3.0)
+    dealias = ((xp.abs(KX) < kcut) & (xp.abs(KY) < kcut)).astype(dtype)
 
-    # 2/3 dealiasing mask
-    kmax_x = (2.0 * np.pi * nx / 2.0) * (2.0 / 3.0)
-    kmax_y = (2.0 * np.pi * ny / 2.0) * (2.0 / 3.0)
-    dealias = ((cp.abs(KX) < kmax_x) & (cp.abs(KY) < kmax_y)).astype(dtype)
+    # ---- smooth base profiles T0(y), S0(y): warm/salty above y = 0.5, cold/fresh below ----
+    w = D(max(0.004, 4.0 * dy))                          # interface thickness, resolved by >= 4 grid points
+    def base(Yv):
+        return D(0.5) * (D(1.0) + xp.tanh((Yv - D(0.5)) / w))
+    B = base(Y)
+    dB = (D(0.5) / w) / xp.cosh((Y - D(0.5)) / w) ** 2                 # dT0/dy
+    d2B = -(D(1.0) / w) * dB * xp.tanh((Y - D(0.5)) / w)               # d2T0/dy2
 
-    # Sharp interface at y = 0.5: warm/salty top (1.0), cold/fresh bottom (0.0)
-    interface_width = dtype(0.004)
-    base_profile = dtype(0.5) * (dtype(1.0) + cp.tanh((Y - dtype(0.5)) / interface_width))
+    # ---- initial departures: multi-mode noise confined to the interface ----
+    rng = np.random.default_rng(42)
+    env = xp.exp(-((Y - D(0.5)) / D(2.5 * float(w))) ** 2)
+    pert = xp.zeros_like(X)
+    for m in range(max(8, n // 24), max(24, n // 7)):
+        pert = pert + D(rng.uniform(0.5, 1.0)) * xp.sin(D(2.0 * np.pi * m) * X + D(rng.uniform(0, 2 * np.pi)))
+    pert = D(0.02) * pert / xp.max(xp.abs(pert)) * env
+    Tp = pert.astype(dtype)
+    Sp = (D(1.15) * pert).astype(dtype)
 
-    # Multi-mode perturbation strictly localized to the interface (zero noise in bulk layers)
-    rng = cp.random.default_rng(42)
-    envelope = cp.exp(-((Y - dtype(0.5)) / dtype(0.008)) ** 2).astype(dtype)
-    pert = cp.zeros_like(X)
-    for m in range(18, 56):
-        phase = dtype(rng.uniform(0.0, 2.0 * np.pi))
-        amp = dtype(rng.uniform(0.5, 1.0))
-        pert += amp * cp.sin(dtype(2.0 * np.pi * m) * X + phase)
-    pert = dtype(0.018) * (pert / cp.max(cp.abs(pert))) * envelope
+    # ---- sponge: relaxes departures to zero near y = 0 and y = 1 (these are the far, quiescent layers) ----
+    sp_w = D(0.06)
+    sponge = (D(30.0) * (xp.exp(-(Y / sp_w) ** 2) + xp.exp(-((D(1.0) - Y) / sp_w) ** 2))).astype(dtype)
 
-    T = cp.clip(base_profile + pert, 0.0, 1.0).astype(dtype)
-    S = cp.clip(base_profile + dtype(1.15) * pert, 0.0, 1.0).astype(dtype)
-    omega = cp.zeros((ny, nx), dtype=dtype)
+    # integrating factors (exact diffusion) are rebuilt whenever the adaptive time step changes
+    def factors(dt_):
+        return xp.exp(-nu * K2 * dt_), xp.exp(-kT * K2 * dt_), xp.exp(-kS * K2 * dt_)
+    N_buoy = float(np.sqrt(1.4 * float(dB.max())))      # peak buoyancy frequency of the interface
+    kfrac = xp.sqrt(K2) / (np.pi * n * np.sqrt(2.0))
+    filt = xp.exp(-36.0 * kfrac ** 18).astype(dtype)
 
-    # Sponge damping near y=0 and y=1 so fluid stays quiescent at top/bottom walls
-    sponge = (
-        dtype(40.0)
-        * (
-            cp.exp(-((Y / dtype(0.04)) ** 2))
-            + cp.exp(-(((dtype(1.0) - Y) / dtype(0.04)) ** 2))
-        )
-    ).astype(dtype)
+    ifft = lambda a: xp.fft.ifft2(a).real
+    fft = xp.fft.fft2
 
-    # Exact integrating-factor diffusion multipliers
-    exp_nu = cp.exp(-nu * K2 * dt).astype(dtype)
-    exp_T = cp.exp(-kappa_T * K2 * dt).astype(dtype)
-    exp_S = cp.exp(-kappa_S * K2 * dt).astype(dtype)
+    def rhs(oh, Th, Sh):
+        ps = oh * inv_K2
+        u, v = ifft(1j * KY * ps), ifft(-1j * KX * ps)
+        om = ifft(oh)
+        T_, S_ = ifft(Th), ifft(Sh)
+        buoy = g_alpha * ifft(1j * KX * Th) - g_beta * ifft(1j * KX * Sh)       # d/dx of (g a T' - g b S')
+        r_om = -(u * ifft(1j * KX * oh) + v * ifft(1j * KY * oh)) + buoy - sponge * om
+        r_T = -(u * ifft(1j * KX * Th) + v * ifft(1j * KY * Th)) - v * dB + kT * d2B - sponge * T_
+        r_S = -(u * ifft(1j * KX * Sh) + v * ifft(1j * KY * Sh)) - v * dB + kS * d2B - sponge * S_
+        return fft(r_om) * dealias, fft(r_T) * dealias, fft(r_S) * dealias
 
-    def rhs(om_hat, T_hat, S_hat):
-        psi_hat = om_hat * inv_K2
-        u = cp.fft.ifft2(1j * KY * psi_hat).real
-        v = cp.fft.ifft2(-1j * KX * psi_hat).real
+    oh = fft(xp.zeros_like(X)); Th = fft(Tp) * dealias; Sh = fft(Sp) * dealias
 
-        om_x = cp.fft.ifft2(1j * KX * om_hat).real
-        om_y = cp.fft.ifft2(1j * KY * om_hat).real
-        T_x = cp.fft.ifft2(1j * KX * T_hat).real
-        T_y = cp.fft.ifft2(1j * KY * T_hat).real
-        S_x = cp.fft.ifft2(1j * KX * S_hat).real
-        S_y = cp.fft.ifft2(1j * KY * S_hat).real
+    import matplotlib.cm  # noqa: F401
+    cmap = matplotlib.colormaps["RdYlBu_r"]
+    out = min(1080, n)
+    stride = max(1, n // out)
+    mp4 = os.path.join(args.out_dir, f"salt_finger_{tier}.mp4")
+    meta_path = os.path.join(args.out_dir, f"simulation_meta_{tier}.json")
+    size = len(range(0, n, stride))
+    ff = subprocess.Popen(["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{size}x{size}",
+                           "-r", "30", "-i", "-", "-c:v", "libx264", "-preset", "medium", "-crf", "17",
+                           "-pix_fmt", "yuv420p", "-movflags", "+faststart", mp4], stdin=subprocess.PIPE)
 
-        om = cp.fft.ifft2(om_hat).real
-        T_phys = cp.fft.ifft2(T_hat).real
-        S_phys = cp.fft.ifft2(S_hat).real
+    print(f"=== SALT FINGERS | TIER={tier} ({gpu_name}) | GRID={n}x{n} | {cfg['dtype']} | FRAMES={cfg['frames']} ===", flush=True)
+    keep = {"S": [], "T": [], "W": []}
+    t_frame = cfg["t_end"] / max(1, cfg["frames"] - 1)       # simulated time between frames
+    t_sim, steps, t0 = 0.0, 0, time.time()
+    for fi in range(1, cfg["frames"] + 1):
+        f0 = time.time()
+        if fi > 1:
+            # adaptive step: advective CFL (0.4) and buoyancy-frequency limit; the sim time per frame is fixed
+            ps = oh * inv_K2
+            vm = max(float(xp.max(xp.abs(ifft(KY * 1j * ps)))), float(xp.max(xp.abs(ifft(-1j * KX * ps)))), 1e-6)
+            dt_max = min(0.4 * dy / vm, 0.5 / N_buoy, 0.02)
+            nsub = int(np.ceil(t_frame / dt_max))
+            dt = D(t_frame / nsub)
+            eN, eT, eS = factors(dt)
+            for _ in range(nsub):
+                k1o, k1T, k1S = rhs(oh, Th, Sh)
+                o1, T1, S1 = (oh + dt * k1o) * eN, (Th + dt * k1T) * eT, (Sh + dt * k1S) * eS
+                k2o, k2T, k2S = rhs(o1, T1, S1)
+                h = D(0.5) * dt
+                oh = (oh * eN + h * (k1o * eN + k2o)) * filt
+                Th = (Th * eT + h * (k1T * eT + k2T)) * filt
+                Sh = (Sh * eS + h * (k1S * eS + k2S)) * filt
+                t_sim += float(dt); steps += 1
+        # display the TOTAL salinity S0 + S' (so the interface and the plumes are both visible)
+        Sfull = xp.clip(B + ifft(Sh), 0.0, 1.0)[::stride, ::stride]
+        a = Sfull.get() if use_gpu else Sfull
+        a = a[::-1, :]                                                 # y up
+        rgb = (cmap(a)[:, :, :3] * 255).astype(np.uint8)
+        ff.stdin.write(np.ascontiguousarray(rgb).tobytes())
+        if args.png_dir:                       # keep S, T and vorticity so every view comes from the same run
+            g = (lambda z: z.get()) if use_gpu else (lambda z: z)
+            keep["S"].append(a.astype(np.float32))
+            keep["T"].append(g(xp.clip(B + ifft(Th), 0.0, 1.0))[::stride, ::stride][::-1, :].astype(np.float32))
+            keep["W"].append(g(ifft(oh))[::stride, ::stride][::-1, :].astype(np.float32))
+        if fi == 1 or fi % 10 == 0 or fi == cfg["frames"]:
+            ps = oh * inv_K2
+            vmax = float(xp.max(xp.abs(ifft(-1j * KX * ps))))
+            print(f"[PROGRESS] [{tier}] frame {fi}/{cfg['frames']}  {time.time() - f0:.2f}s  steps={steps} t={t_sim:.4f}  max|v|={vmax:.3e}", flush=True)
+    ff.stdin.close(); ff.wait()
 
-        # Buoyancy torque: d/dx(g*alpha*T - g*beta*S)
-        buoy_x = g_alpha * T_x - g_beta * S_x
-
-        nl_om = cp.fft.fft2(-(u * om_x + v * om_y) + buoy_x - sponge * om) * dealias
-        nl_T = cp.fft.fft2(-(u * T_x + v * T_y) - sponge * (T_phys - base_profile)) * dealias
-        nl_S = cp.fft.fft2(-(u * S_x + v * S_y) - sponge * (S_phys - base_profile)) * dealias
-        return nl_om, nl_T, nl_S
-
-    om_hat = cp.fft.fft2(omega) * dealias
-    T_hat = cp.fft.fft2(T) * dealias
-    S_hat = cp.fft.fft2(S) * dealias
-
-    render_size = min(1080, ny)
-    stride = max(1, ny // render_size)
-    cmap = cm.get_cmap("coolwarm")
-
-    t_sim = 0.0
-    step_count = 0
-    t0 = time.time()
-
-    print(f"=== SALT FINGER SIMULATION | TIER={tier} ({gpu_name}) | GRID={nx}x{ny} | DTYPE={cfg['dtype']} | FRAMES={cfg['frames']} ===")
-
-    for frame_idx in range(1, cfg["frames"] + 1):
-        f_start = time.time()
-        if frame_idx > 1:
-            for _ in range(cfg["steps_per_frame"]):
-                k1_om, k1_T, k1_S = rhs(om_hat, T_hat, S_hat)
-                om_1 = (om_hat + dt * k1_om) * exp_nu
-                T_1 = (T_hat + dt * k1_T) * exp_T
-                S_1 = (S_hat + dt * k1_S) * exp_S
-
-                k2_om, k2_T, k2_S = rhs(om_1, T_1, S_1)
-                om_hat = (om_hat * exp_nu + dtype(0.5) * dt * (k1_om * exp_nu + k2_om)) * dealias
-                T_hat = (T_hat * exp_T + dtype(0.5) * dt * (k1_T * exp_T + k2_T)) * dealias
-                S_hat = (S_hat * exp_S + dtype(0.5) * dt * (k1_S * exp_S + k2_S)) * dealias
-
-                t_sim += float(dt)
-                step_count += 1
-
-        S_vis = cp.clip(cp.fft.ifft2(S_hat).real[::stride, ::stride], 0.0, 1.0)
-        S_cpu = cp.asnumpy(S_vis)[::-1, :]
-        rgba = (cmap(S_cpu)[:, :, :3] * 255.0).astype(np.uint8)
-
-        frame_path = os.path.join(tmp_dir, f"frame_{frame_idx:04d}.raw")
-        rgba.tofile(frame_path)
-
-        if frame_idx == 1 or frame_idx % 10 == 0 or frame_idx == cfg["frames"]:
-            cp.cuda.Stream.null.synchronize()
-            print(f"[PROGRESS] [{tier}] Frame {frame_idx}/{cfg['frames']} in {time.time() - f_start:.2f}s (steps={step_count}, t={t_sim:.4f})")
-
-    mp4_name = f"salt_finger_{tier}.mp4"
-    meta_name = f"simulation_meta_{tier}.json"
-    mp4_path = os.path.join(args.out_dir, mp4_name)
-    meta_path = os.path.join(args.out_dir, meta_name)
-
-    h_out, w_out = S_cpu.shape
-    ffmpeg_cmd = [
-        "ffmpeg", "-y",
-        "-f", "rawvideo",
-        "-pix_fmt", "rgb24",
-        "-s", f"{w_out}x{h_out}",
-        "-r", "30",
-        "-i", f"concat:{'|'.join(os.path.join(tmp_dir, f'frame_{i:04d}.raw') for i in range(1, cfg['frames'] + 1))}",
-        "-c:v", "libx264",
-        "-preset", "medium",
-        "-crf", "17",
-        "-pix_fmt", "yuv420p",
-        "-movflags", "+faststart",
-        mp4_path,
-    ]
-    subprocess.run(ffmpeg_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
+    if args.png_dir:
+        from PIL import Image
+        wmax = float(np.percentile(np.abs(np.stack(keep["W"][-20:])), 99.7))
+        maps = {"S": ("RdYlBu_r", 0.0, 1.0), "T": ("RdYlBu_r", 0.0, 1.0), "W": ("RdBu_r", -wmax, wmax)}
+        for fld, (cm_name, lo, hi) in maps.items():
+            cm_ = matplotlib.colormaps[cm_name]
+            for i, arr in enumerate(keep[fld]):
+                img = (cm_(np.clip((arr - lo) / (hi - lo), 0, 1))[:, :, :3] * 255).astype(np.uint8)
+                Image.fromarray(img).save(os.path.join(args.png_dir, f"{fld}_{i + 1:04d}.png"))
     elapsed = time.time() - t0
-    meta = {
-        "tier": tier,
-        "gpu_name": gpu_name,
-        "grid": [nx, ny],
-        "precision": cfg["dtype"],
-        "frames": cfg["frames"],
-        "fps": 30,
-        "sim_time": round(t_sim, 6),
-        "total_steps": step_count,
-        "wall_seconds": round(elapsed, 2),
-        "nu": cfg["nu"],
-        "kappa_T": cfg["kappa_T"],
-        "kappa_S": cfg["kappa_S"],
-    }
+    meta = {"tier": tier, "gpu_name": gpu_name, "grid": [n, n], "precision": cfg["dtype"], "frames": cfg["frames"], "fps": 30, "t_end": cfg["t_end"],
+            "sim_time": round(t_sim, 6), "total_steps": steps, "wall_seconds": round(elapsed, 2),
+            "nu": cfg["nu"], "kappa_T": cfg["kappa_T"], "kappa_S": float(kS), "tau": cfg["tau"], "colormap": "RdYlBu_r (total salinity)"}
     with open(meta_path, "w") as f:
         json.dump(meta, f, indent=2)
-
-    shutil.rmtree(tmp_dir, ignore_errors=True)
-    print(f"[SUCCESS] Wrote {mp4_path} and {meta_path} in {elapsed:.2f}s")
+    print(f"[SUCCESS] Wrote {mp4} and {meta_path} in {elapsed:.1f}s", flush=True)
 
 
 if __name__ == "__main__":
