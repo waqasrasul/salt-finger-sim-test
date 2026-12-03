@@ -1,0 +1,20 @@
+{
+  "tier": "T4",
+  "gpu_name": "Tesla T4",
+  "grid": [
+    512,
+    512
+  ],
+  "precision": "float32",
+  "frames": 180,
+  "fps": 30,
+  "t_end": 8.0,
+  "sim_time": 8.0,
+  "total_steps": 1057,
+  "wall_seconds": 13.25,
+  "nu": 0.00012,
+  "kappa_T": 0.00012,
+  "kappa_S": 1.2000000424450263e-05,
+  "tau": 0.1,
+  "colormap": "RdYlBu_r (total salinity)"
+}
