@@ -168,6 +168,7 @@ def main():
 
     print(f"=== SALT FINGERS | TIER={tier} ({gpu_name}) | GRID={n}x{n} | {cfg['dtype']} | FRAMES={cfg['frames']} ===", flush=True)
     keep = {"S": [], "T": [], "W": []}
+    diag = []                                   # per-frame growth diagnostics, written to the metadata file
     t_frame = cfg["t_end"] / max(1, cfg["frames"] - 1)       # simulated time between frames
     t_sim, steps, t0 = 0.0, 0, time.time()
     for fi in range(1, cfg["frames"] + 1):
@@ -200,10 +201,16 @@ def main():
             keep["S"].append(a.astype(np.float32))
             keep["T"].append(g(xp.clip(B + ifft(Th), 0.0, 1.0))[::stride, ::stride][::-1, :].astype(np.float32))
             keep["W"].append(g(ifft(oh))[::stride, ::stride][::-1, :].astype(np.float32))
+        # growth diagnostics every frame: mixing-layer thickness h (rows where the horizontal-mean salinity is
+        # between 0.05 and 0.95, as a fraction of the box) and the peak velocity
+        ps = oh * inv_K2
+        vmax = float(xp.maximum(xp.max(xp.abs(ifft(-1j * KX * ps))), xp.max(xp.abs(ifft(1j * KY * ps)))))
+        prof = np.asarray((xp.mean(Sfull, axis=1)).get() if use_gpu else xp.mean(Sfull, axis=1))
+        rows = np.where((prof > 0.05) & (prof < 0.95))[0]
+        h_mix = float((rows.max() - rows.min() + 1) / len(prof)) if len(rows) else 0.0
+        diag.append({"frame": fi, "t": round(t_sim, 5), "mixing_layer_h": round(h_mix, 5), "max_abs_v": round(vmax, 5)})
         if fi == 1 or fi % 10 == 0 or fi == cfg["frames"]:
-            ps = oh * inv_K2
-            vmax = float(xp.max(xp.abs(ifft(-1j * KX * ps))))
-            print(f"[PROGRESS] [{tier}] frame {fi}/{cfg['frames']}  {time.time() - f0:.2f}s  steps={steps} t={t_sim:.4f}  max|v|={vmax:.3e}", flush=True)
+            print(f"[PROGRESS] [{tier}] frame {fi}/{cfg['frames']}  {time.time() - f0:.2f}s  steps={steps} t={t_sim:.4f}  max|v|={vmax:.3e}  h={h_mix:.3f}", flush=True)
     ff.stdin.close(); ff.wait()
 
     if args.png_dir:
@@ -219,6 +226,11 @@ def main():
     meta = {"tier": tier, "gpu_name": gpu_name, "grid": [n, n], "precision": cfg["dtype"], "frames": cfg["frames"], "fps": 30, "t_end": cfg["t_end"],
             "sim_time": round(t_sim, 6), "total_steps": steps, "wall_seconds": round(elapsed, 2),
             "nu": cfg["nu"], "kappa_T": cfg["kappa_T"], "kappa_S": float(kS), "tau": cfg["tau"], "colormap": "RdYlBu_r (total salinity)"}
+    # growth rate dh/dt by central differences over +-4 frames (units: box lengths per unit time)
+    for i, d_ in enumerate(diag):
+        a_, b_ = max(0, i - 4), min(len(diag) - 1, i + 4)
+        d_["growth_rate_dh_dt"] = round((diag[b_]["mixing_layer_h"] - diag[a_]["mixing_layer_h"]) / max(1e-9, diag[b_]["t"] - diag[a_]["t"]), 5)
+    meta["diagnostics"] = diag
     with open(meta_path, "w") as f:
         json.dump(meta, f, indent=2)
     print(f"[SUCCESS] Wrote {mp4} and {meta_path} in {elapsed:.1f}s", flush=True)

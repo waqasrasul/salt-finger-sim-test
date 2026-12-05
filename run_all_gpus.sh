@@ -34,7 +34,8 @@ run_tier() {
   echo "Benchmarking GPU tier: $tier (session=$session)"
   echo "============================================================"
   create_session_with_retry "$session" "$tier" || return 1
-  
+  "$COLAB_BIN" --auth adc drivemount -s "$session" || true
+
   "$COLAB_BIN" --auth adc ssh -s "$session" -- "
     set -e
     cd /content
@@ -44,7 +45,7 @@ run_tier() {
     cd /content/salt-finger-sim-test
     python3 -u run_test.py --tier '$tier'
     mkdir -p /content/drive/MyDrive/salt_finger_test
-    cp '$mp4' '$meta' /content/drive/MyDrive/salt_finger_test/ 2>/dev/null || true
+    cp '$mp4' '$meta' /content/drive/MyDrive/salt_finger_test/
   " || return 1
 
   mkdir -p "$REPO_DIR/assets"
